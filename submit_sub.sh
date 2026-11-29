@@ -416,6 +416,8 @@ echo "Slurm logs:  ${SLURM_LOG_DIR}/bNNN_<jobid>.out"
 echo "             ${SLURM_LOG_DIR}/bNNN_<jobid>.err"
 echo "Batches:     ${n_jobs}  (subjects/job target=${SUBJECTS_PER_JOB})"
 echo "Walltime:    ~$(( SUBJECTS_PER_JOB * 30 )) min/job budget (assume ~30 min/subject; short=180 min)"
+# CHANGE: shows whether the job will use the accuracy path (8 / 15 epochs)
+echo "Accuracy:    NEUROBOLT_ACCURACY_TWEAKS=${NEUROBOLT_ACCURACY_TWEAKS:-0}  (1 = 8 baseline / 15 attention epochs)"
 if (( SKIP_COMPLETED_EXPORT )); then
   echo "Skip done:   NEUROBOLT_SKIP_COMPLETED=1 (main.py also skips completed in campaign)"
 fi
