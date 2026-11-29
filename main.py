@@ -23,6 +23,7 @@ runs are written under. Each job writes a unique folder under `runs/`.
 """
 
 import argparse
+import copy  # CHANGE: copy best weights when accuracy tweaks are on
 import datetime
 import json
 import os
@@ -161,6 +162,84 @@ args.model_hz = 200
 args.ch_names = []  # filled from Algermissen npz in get_dataset / main
 
 
+# --- CHANGE: accuracy path. Off unless NEUROBOLT_ACCURACY_TWEAKS=1.
+# Original run stays above: 20 epochs, warmup 5, plain MSELoss in main().
+class MSECorrLoss(torch.nn.Module):
+    """Mean squared error plus a penalty on low Pearson correlation.
+
+    Validation and test are scored by correlation. MSE on z-scored targets can
+    drop by shrinking predictions toward 0 without lining the traces up.
+    `corr_weight == 0` is plain MSE, which is what the original path uses.
+    """
+
+    def __init__(self, corr_weight=0.5):
+        super().__init__()
+        self.mse = torch.nn.MSELoss()
+        self.corr_weight = corr_weight
+
+    def forward(self, pred, target):
+        mse = self.mse(pred, target)
+        if self.corr_weight == 0:
+            return mse
+        predicted = pred.float().reshape(-1)
+        actual = target.float().reshape(-1)
+        predicted = predicted - predicted.mean()
+        actual = actual - actual.mean()
+        denom = predicted.norm() * actual.norm()
+        corr = (predicted * actual).sum() / denom.clamp_min(1e-8)
+        return mse + self.corr_weight * (1.0 - corr)
+
+    def extra_repr(self):
+        return f"corr_weight={self.corr_weight}"
+
+
+def _env_on(name, default='0'):
+    raw = os.environ.get(name, default).strip().lower()
+    return raw in {'1', 'true', 'yes', 'on'}
+
+
+# Accuracy path is off unless NEUROBOLT_ACCURACY_TWEAKS=1, so an existing
+# 20-epoch MSE job is unchanged. The original settings stay on `args` above.
+args.accuracy_tweaks = _env_on('NEUROBOLT_ACCURACY_TWEAKS', default='0')
+args.corr_loss_weight = 0.0
+args.early_stop_patience = 0
+args.match_band_sum_scale = False
+if args.accuracy_tweaks:
+    # Shared: the logged run did not move until warmup finished, then
+    # validation correlation peaked and training correlation kept climbing.
+    # Two warmup epochs still starts the step size at 0. Clip keeps the
+    # correlation term from producing a single huge step on an 8-window batch.
+    args.warmup_epochs = 2
+    args.clip_grad = 5.0
+    if TRAINING_MODE == 'attention':
+        # Band/channel scorers are not in the LaBraM checkpoint, so they need
+        # longer than the baseline sum/mean pool. A smaller correlation weight
+        # keeps those new scores from being driven by a noisy batch correlation.
+        args.epochs = 15
+        args.corr_loss_weight = 0.3
+        args.early_stop_patience = 4
+        args.match_band_sum_scale = True
+    else:
+        # On the shared baseline curve, validation correlation was highest at
+        # epochs 6-8 and then fell. Eight epochs covers that peak once warmup
+        # is shortened from 5 to 2.
+        args.epochs = 8
+        args.corr_loss_weight = 0.5
+        args.early_stop_patience = 3
+    print(
+        f"Accuracy tweaks ON ({TRAINING_MODE}): epochs={args.epochs}, "
+        f"warmup_epochs={args.warmup_epochs}, clip_grad={args.clip_grad}, "
+        f"corr_loss_weight={args.corr_loss_weight}, "
+        f"early_stop_patience={args.early_stop_patience}, "
+        f"match_band_sum_scale={args.match_band_sum_scale}")
+else:
+    print(
+        f"Accuracy tweaks OFF ({TRAINING_MODE}): epochs={args.epochs}, "
+        f"warmup_epochs={args.warmup_epochs}, MSE loss, "
+        f"checkpoint only if test correlation > 0")
+# --- END CHANGE: accuracy path config
+
+
 def list_algermissen_subjects(dataset_root, skip=None):
     """Sorted unique subject IDs from `{subject}_block*.npz`, minus skip set."""
     if skip is None:
@@ -254,6 +333,12 @@ def prepare_run_dirs(args, subject, checkpoint_root):
         'lr': args.lr,
         'batch_size': args.batch_size,
         'epochs': args.epochs,
+        # CHANGE: record the accuracy-path settings next to the original epochs
+        'warmup_epochs': args.warmup_epochs,
+        'accuracy_tweaks': bool(getattr(args, 'accuracy_tweaks', False)),
+        'corr_loss_weight': getattr(args, 'corr_loss_weight', 0.0),
+        'early_stop_patience': getattr(args, 'early_stop_patience', 0),
+        'match_band_sum_scale': bool(getattr(args, 'match_band_sum_scale', False)),
         'timestamp': ts,
         'run_name': run_name,
     }
@@ -300,6 +385,51 @@ def get_dataset(args):
             tr=args.TR,
         )
     return train_dataset, test_dataset, val_dataset, ch_names, metrics, None
+
+
+# --- CHANGE: plot helper used only by the accuracy path
+def _save_prediction_figure(args, epoch, val_stats, test_stats):
+    """Same validation/test overlay the original loop writes on a new best."""
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 10))
+    if isinstance(val_stats['true'], list):
+        val_true = torch.cat(val_stats['true'], dim=0).cpu().numpy()
+        val_pred = torch.cat(val_stats['predictions'], dim=0).cpu().numpy()
+        test_true = torch.cat(test_stats['true'], dim=0).cpu().numpy()
+        test_pred = torch.cat(test_stats['predictions'], dim=0).cpu().numpy()
+    else:
+        val_true = val_stats['true']
+        val_pred = val_stats['predictions']
+        test_true = test_stats['true']
+        test_pred = test_stats['predictions']
+
+    val_true = np.squeeze(val_true)
+    val_pred = np.squeeze(val_pred)
+    test_true = np.squeeze(test_true)
+    test_pred = np.squeeze(test_pred)
+
+    ax1.plot(val_true, 'b-', label='True', alpha=0.7)
+    ax1.plot(val_pred, 'r-', label='Predicted', alpha=0.7)
+    ax1.set_title('Final Validation Set Predictions')
+    ax1.set_xlabel('Time Points')
+    ax1.set_ylabel('Value')
+    ax1.legend()
+    ax1.text(0.02, 0.98, f"Correlation: {val_stats['corr']:.3f}",
+             transform=ax1.transAxes, verticalalignment='top')
+
+    ax2.plot(test_true, 'b-', label='True', alpha=0.7)
+    ax2.plot(test_pred, 'r-', label='Predicted', alpha=0.7)
+    ax2.set_title('Final Test Set Predictions')
+    ax2.set_xlabel('Time Points')
+    ax2.set_ylabel('Value')
+    ax2.legend()
+    ax2.text(0.02, 0.98, f"Correlation: {test_stats['corr']:.3f}",
+             transform=ax2.transAxes, verticalalignment='top')
+
+    plt.tight_layout()
+    save_path = os.path.join(args.output_dir, f'predictions_vs_true_epoch{epoch}.png')
+    plt.savefig(save_path)
+    plt.close()
+# --- END CHANGE: plot helper
 
 
 def main(args):
@@ -390,6 +520,14 @@ def main(args):
     )
 
     model = get_models(args)
+    # --- CHANGE: attention only, and only when accuracy tweaks are on.
+    # Rescale band pooling so uniform weights match the baseline sum.
+    if getattr(args, 'match_band_sum_scale', False):
+        band_attn = getattr(getattr(model, 'mss_module', None), 'band_attn', None)
+        if band_attn is not None:
+            band_attn.match_sum_scale = True
+            print("Band attention scale: uniform weights reproduce the baseline sum")
+    # --- END CHANGE: band sum scale
     # Restore head_act (previously commented out here). VS prediction is MSE
     # regression, so Identity — not sigmoid/softmax. Live NeuroBOLTransformer
     # did not define the attr, which raised AttributeError in forward.
@@ -487,7 +625,15 @@ def main(args):
         args.weight_decay, args.weight_decay_end, args.epochs, num_training_steps_per_epoch)
     print("Max WD = %.7f, Min WD = %.7f" % (max(wd_schedule_values), min(wd_schedule_values)))
 
-    criterion = torch.nn.MSELoss()
+    # --- CHANGE: train loss. else is the original MSELoss.
+    if args.accuracy_tweaks:
+        criterion = MSECorrLoss(corr_weight=args.corr_loss_weight)
+        print(
+            "Train loss is MSE + corr_weight * (1 - batch correlation). "
+            "Val and test loss stay plain MSE.")
+    else:
+        criterion = torch.nn.MSELoss()
+    # --- END CHANGE: train loss
     print("criterion = %s" % str(criterion))
 
     utils.auto_load_model(
@@ -496,8 +642,15 @@ def main(args):
 
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
-    max_corr_test = 0.0
-    min_mse = 10
+    max_corr_test = 0.0  # original path
+    min_mse = 10  # original path
+    # --- CHANGE: accuracy path tracks validation correlation, not min val MSE
+    best_val_corr = -np.inf
+    best_epoch = -1
+    test_corr_at_best = float('nan')
+    epochs_without_improve = 0
+    best_state = None
+    # --- END CHANGE: accuracy-path trackers
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
@@ -528,7 +681,31 @@ def main(args):
             f"{epoch}-trcorr{train_corr:.2f}-valmse{val_mse:.4f}"
             f"-valcorr{val_corr:.4f}-testmse{test_mse:.4f}-testcorr{test_corr:.4f}"
         )
-        if min_mse > val_stats["mse"]:
+        # --- CHANGE: accuracy path saves the best validation correlation.
+        # Test correlation is logged and does not decide the checkpoint.
+        if args.accuracy_tweaks:
+            improved = np.isfinite(val_corr) and val_corr > best_val_corr
+            if improved:
+                best_val_corr = val_corr
+                best_epoch = epoch
+                test_corr_at_best = test_corr
+                epochs_without_improve = 0
+                best_state = copy.deepcopy(model_without_ddp.state_dict())
+                if utils.get_rank() == 0:
+                    _save_prediction_figure(args, epoch, val_stats, test_stats)
+                if args.output_dir and args.save_ckpt:
+                    utils.save_model(
+                        args=args, model=model, model_without_ddp=model_without_ddp,
+                        optimizer=optimizer, loss_scaler=loss_scaler,
+                        epoch=epochname, model_ema=model_ema)
+            elif epoch >= args.warmup_epochs:
+                epochs_without_improve += 1
+            print(
+                f"Best val corr: {best_val_corr:.2f} at epoch {best_epoch}, "
+                f"test corr at that epoch: {test_corr_at_best:.2f}")
+        # --- END CHANGE: accuracy-path checkpoint
+        # --- original path: best val MSE, save only if test correlation > 0
+        elif min_mse > val_stats["mse"]:
             min_mse = val_stats["mse"]
             max_corr_test = test_stats["corr"]
 
@@ -579,8 +756,10 @@ def main(args):
                 utils.save_model(
                     args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
                     loss_scaler=loss_scaler, epoch=epochname, model_ema=model_ema)
+        # --- END original path
 
-        print(f'Min mse val: {min_mse:.2f}, max corr test: {max_corr_test:.2f}')
+        if not args.accuracy_tweaks:
+            print(f'Min mse val: {min_mse:.2f}, max corr test: {max_corr_test:.2f}')
         if log_writer is not None:
             for key, value in val_stats.items():
                 if key == 'corr':
@@ -612,6 +791,23 @@ def main(args):
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
 
+        # --- CHANGE: stop after warmup if val correlation has stalled, then
+        # reload that epoch so the final eval is not the last epoch.
+        if (args.accuracy_tweaks and args.early_stop_patience > 0
+                and epoch >= args.warmup_epochs
+                and epochs_without_improve >= args.early_stop_patience):
+            print(
+                f"Early stop at epoch {epoch}: validation correlation did not "
+                f"improve for {args.early_stop_patience} epochs after warmup")
+            break
+
+    if args.accuracy_tweaks and best_state is not None:
+        model_without_ddp.load_state_dict(best_state)
+        print(
+            f"Restored epoch {best_epoch} "
+            f"(val corr {best_val_corr:.2f}) for the final evaluation")
+    # --- END CHANGE: early stop and restore
+
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str))
@@ -621,10 +817,6 @@ def main(args):
              metrics=metrics, is_binary=args.nb_roi == 1)
     evaluate(data_loader_test, model, device, header='Test:', ch_names=ch_names,
              metrics=metrics, is_binary=args.nb_roi == 1)
-
-
-def _env_flag(name):
-    return os.environ.get(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 if __name__ == '__main__':
@@ -644,7 +836,7 @@ if __name__ == '__main__':
     for i, s in enumerate(all_subjects):
         print(f"  array task {i} -> {s}")
 
-    skip_completed = _env_flag('NEUROBOLT_SKIP_COMPLETED')
+    skip_completed = _env_on('NEUROBOLT_SKIP_COMPLETED')
     for subject in subjects:
         if skip_completed:
             hits = list(Path(checkpoint_root).glob(
