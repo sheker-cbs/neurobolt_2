@@ -139,6 +139,12 @@ export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
 # Flip to "attention" for the experimental stack (and #SBATCH paths above).
 export NEUROBOLT_TRAINING_MODE="${NEUROBOLT_TRAINING_MODE:-baseline}"
 
+# --- CHANGE: accuracy path. Leave unset or 0 for the original 20-epoch MSE run.
+# 1 -> baseline 8 epochs, attention 15 epochs, plus the main.py tweaks.
+#   NEUROBOLT_ACCURACY_TWEAKS=1 sbatch --export=ALL run_neuro.sh
+export NEUROBOLT_ACCURACY_TWEAKS="${NEUROBOLT_ACCURACY_TWEAKS:-0}"
+# --- END CHANGE: accuracy path
+
 if [ "$NEUROBOLT_TRAINING_MODE" = "attention" ] || [ "$NEUROBOLT_TRAINING_MODE" = "attn" ]; then
   mkdir -p logs/attn
 else
@@ -146,6 +152,7 @@ else
 fi
 
 echo "NEUROBOLT_TRAINING_MODE=${NEUROBOLT_TRAINING_MODE}"
+echo "NEUROBOLT_ACCURACY_TWEAKS=${NEUROBOLT_ACCURACY_TWEAKS}"  # CHANGE: accuracy path on/off
 echo "NEUROBOLT_SUBJECT=${NEUROBOLT_SUBJECT:-}"
 echo "NEUROBOLT_SUBJECTS=${NEUROBOLT_SUBJECTS:-}"
 echo "NEUROBOLT_CAMPAIGN_DIR=${NEUROBOLT_CAMPAIGN_DIR:-}"
