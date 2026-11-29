@@ -11,6 +11,9 @@ data/logs_attn/output_logs/
 data/logs_baseline/error_logs/
 data/logs_baseline/output_logs
 checkpoints/
+logs/
+old-logs/
+
 
 #Miscellaneous
 assets/
