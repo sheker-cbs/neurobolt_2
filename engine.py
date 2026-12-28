@@ -17,6 +17,24 @@ import utils
 from einops import rearrange
 
 
+def _unwrap_model(model):
+    return model.module if hasattr(model, "module") else model
+
+
+def _attention_encoder(model):
+    """Spectral encoder that stores band/channel weights, or None in baseline."""
+    mss = getattr(_unwrap_model(model), "mss_module", None)
+    if mss is None or not hasattr(mss, "band_attn"):
+        return None
+    return mss
+
+
+def _all_reduce_sum(tensor):
+    if utils.is_dist_avail_and_initialized():
+        torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
+    return tensor
+
+
 def train_class_batch(model, samples, target, criterion, ch_names, spec_chan=None):
     if ch_names is None:
         outputs = model(samples)
@@ -148,6 +166,13 @@ def evaluate(data_loader, model, device, header='Test:', ch_names=None, metrics=
     model.eval()
     pred = []
     true = []
+    # CHANGE: BandAttention / ChannelAttention overwrite last_*_weights every
+    # forward. Sum them here so the epoch log is the mean over the whole split,
+    # not the last batch only. Baseline has no band_attn, so this stays empty.
+    mss = _attention_encoder(model)
+    channel_sum = None
+    band_sum = None
+    weight_count = 0
     for step, batch in enumerate(metric_logger.log_every(data_loader, 10, header)):
         EEG = batch[0]
         target = batch[-1]
@@ -166,6 +191,18 @@ def evaluate(data_loader, model, device, header='Test:', ch_names=None, metrics=
             else:
                 output = model(EEG)
             loss = criterion(output, target)
+
+        if mss is not None and hasattr(mss, "last_channel_weights"):
+            channel_w = mss.last_channel_weights.detach().float()
+            band_w = mss.last_band_weights.detach().float()
+            if channel_sum is None:
+                channel_sum = torch.zeros(
+                    channel_w.shape[1], device=channel_w.device)
+                band_sum = torch.zeros(
+                    band_w.shape[1], band_w.shape[2], device=band_w.device)
+            channel_sum += channel_w.sum(dim=0)
+            band_sum += band_w.sum(dim=0)
+            weight_count += channel_w.shape[0]
 
         output = output.cpu()
         target = target.cpu()
@@ -191,4 +228,14 @@ def evaluate(data_loader, model, device, header='Test:', ch_names=None, metrics=
     ret['loss'] = metric_logger.loss.global_avg
     ret['true'] = true
     ret['predictions'] = pred
+    if channel_sum is not None and weight_count > 0:
+        count = torch.tensor([weight_count], device=channel_sum.device, dtype=torch.float32)
+        _all_reduce_sum(channel_sum)
+        _all_reduce_sum(band_sum)
+        _all_reduce_sum(count)
+        n = float(count.item())
+        # channel: (n_channels,), band: (n_channels, n_bands), both mean over windows
+        ret['channel_weights'] = (channel_sum / n).cpu().numpy()
+        ret['band_weights'] = (band_sum / n).cpu().numpy()
+        ret['n_weight_windows'] = int(n)
     return ret
