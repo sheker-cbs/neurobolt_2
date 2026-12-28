@@ -173,6 +173,7 @@ class MSSEncoder(nn.Module):
         ts_per_channel = ts
         emb, channel_weights = self.channel_attn(
             self.transformer(emb), n_channels=n_channels, ts_per_channel=ts_per_channel)
+        # Last batch only. engine.evaluate averages these over the split.
         self.last_channel_weights = channel_weights
         self.last_band_weights = torch.stack(band_weights_per_channel, dim=1)
         return emb
