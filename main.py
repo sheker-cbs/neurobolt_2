@@ -304,6 +304,7 @@ def prepare_run_dirs(args, subject, checkpoint_root):
       {checkpoint_path}/{log_baseline|log_attn}/runs/
           {YYYY-MM-DD_HH:MM:SS}_j{JOB}_a{ARRAY}_{mode}_{subject}/
         log.txt, run_meta.json, predictions_vs_true_epoch*.png, tb/,
+        attention_weights.jsonl and attention_weights_*_epoch*.npz (attention),
         {dataname}-VS_smooth_16s-.../   (from runtime.save_model)
     Off SLURM, JOB is `local` and `_a{ARRAY}` is omitted.
     `checkpoint_root` is the mode folder, or NEUROBOLT_CAMPAIGN_DIR when set.
@@ -430,6 +431,100 @@ def _save_prediction_figure(args, epoch, val_stats, test_stats):
     plt.savefig(save_path)
     plt.close()
 # --- END CHANGE: plot helper
+
+
+# --- CHANGE: attention mode logs the pooling weights BandAttention and
+# ChannelAttention already compute. A nearly uniform mean means those layers
+# are not selecting a band or a channel, and attention is acting like a
+# scaled version of the baseline sum/mean pool.
+def _norm_entropy(weights):
+    """1.0 = uniform weights, 0.0 = all mass on one entry."""
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    w = np.clip(w, 1e-12, None)
+    w = w / w.sum()
+    return float(-(w * np.log(w)).sum() / np.log(len(w)))
+
+
+def _band_labels(n_bands, scale1=100):
+    """STFT sizes used by MSSEncoder: scale1 * 2**n."""
+    return [f"nfft{scale1 * (2 ** i)}" for i in range(n_bands)]
+
+
+def _log_attention_weights(args, epoch, split, stats, ch_names, log_writer=None):
+    """Print and save mean band/channel weights for one eval split.
+
+    No-op in baseline mode, where evaluate() does not return these arrays.
+    """
+    if 'channel_weights' not in stats or 'band_weights' not in stats:
+        return None
+    channel_w = np.asarray(stats['channel_weights'], dtype=np.float64)
+    band_w = np.asarray(stats['band_weights'], dtype=np.float64)  # (channels, bands)
+    band_mean = band_w.mean(axis=0)
+    n_channels = channel_w.shape[0]
+    n_bands = band_mean.shape[0]
+    channel_uniform = 1.0 / n_channels
+    band_uniform = 1.0 / n_bands
+    channel_entropy = _norm_entropy(channel_w)
+    band_entropy = _norm_entropy(band_mean)
+    labels = _band_labels(n_bands)
+    names = list(ch_names) if ch_names is not None else [f"ch{i}" for i in range(n_channels)]
+    if len(names) != n_channels:
+        names = [f"ch{i}" for i in range(n_channels)]
+
+    band_txt = " ".join(
+        f"{lab}={band_mean[i]:.3f}" for i, lab in enumerate(labels))
+    top = np.argsort(channel_w)[::-1][:5]
+    top_txt = " ".join(f"{names[i]}={channel_w[i]:.3f}" for i in top)
+    print(
+        f"Attention weights ({split}, epoch {epoch}, "
+        f"{stats.get('n_weight_windows', '?')} windows):")
+    print(
+        f"  bands: {band_txt}  uniform={band_uniform:.3f}  "
+        f"norm_entropy={band_entropy:.3f}  max={band_mean.max():.3f}")
+    print(
+        f"  channels: top {top_txt}  uniform={channel_uniform:.3f}  "
+        f"norm_entropy={channel_entropy:.3f}  max={channel_w.max():.3f}")
+    print(
+        "  norm_entropy near 1.0 means the weights are nearly uniform, "
+        "so attention is not selecting a band or a channel.")
+
+    summary = {
+        'epoch': epoch,
+        'split': split,
+        'n_windows': int(stats.get('n_weight_windows', 0)),
+        'band_labels': labels,
+        'band_mean': [float(x) for x in band_mean],
+        'band_uniform': band_uniform,
+        'band_norm_entropy': band_entropy,
+        'band_max': float(band_mean.max()),
+        'channel_names': names,
+        'channel_mean': [float(x) for x in channel_w],
+        'channel_uniform': channel_uniform,
+        'channel_norm_entropy': channel_entropy,
+        'channel_max': float(channel_w.max()),
+        'band_mean_per_channel': band_w.tolist(),
+    }
+    if args.output_dir and utils.is_main_process():
+        path = os.path.join(args.output_dir, "attention_weights.jsonl")
+        with open(path, mode="a", encoding="utf-8") as f:
+            f.write(json.dumps(summary) + "\n")
+        np.savez(
+            os.path.join(args.output_dir, f"attention_weights_{split}_epoch{epoch}.npz"),
+            channel_weights=channel_w,
+            band_weights=band_w,
+            band_mean=band_mean,
+            channel_names=np.asarray(names),
+            band_labels=np.asarray(labels),
+        )
+    if log_writer is not None:
+        log_writer.update(band_norm_entropy=band_entropy, head=f"attn_{split}", step=epoch)
+        log_writer.update(channel_norm_entropy=channel_entropy, head=f"attn_{split}", step=epoch)
+        log_writer.update(band_max=float(band_mean.max()), head=f"attn_{split}", step=epoch)
+        log_writer.update(channel_max=float(channel_w.max()), head=f"attn_{split}", step=epoch)
+        for i, lab in enumerate(labels):
+            log_writer.update(**{lab: float(band_mean[i])}, head=f"attn_{split}_band", step=epoch)
+    return summary
+# --- END CHANGE: attention weight log
 
 
 def main(args):
@@ -672,6 +767,11 @@ def main(args):
         test_stats = evaluate(data_loader_test, model, device, header='Test:', ch_names=ch_names, metrics=metrics,
                               is_binary=args.nb_roi == 1)
         print(f"Correlation of the network on the {len(dataset_test)} test EEG: {test_stats['corr']:.2f}")
+        # CHANGE: attention mode only. Baseline evaluate() returns no weights.
+        val_attn = _log_attention_weights(
+            args, epoch, 'val', val_stats, ch_names, log_writer=log_writer)
+        test_attn = _log_attention_weights(
+            args, epoch, 'test', test_stats, ch_names, log_writer=log_writer)
         train_corr = train_stats["corr"]
         val_mse = val_stats["mse"]
         val_corr = val_stats["corr"]
@@ -784,6 +884,18 @@ def main(args):
             'epoch': epoch,
             'n_parameters': n_parameters
         }
+        # CHANGE: keep the uniformity scores in log.txt. Full weight vectors
+        # are in attention_weights.jsonl.
+        if val_attn is not None:
+            log_stats['val_band_norm_entropy'] = val_attn['band_norm_entropy']
+            log_stats['val_channel_norm_entropy'] = val_attn['channel_norm_entropy']
+            log_stats['val_band_max'] = val_attn['band_max']
+            log_stats['val_channel_max'] = val_attn['channel_max']
+        if test_attn is not None:
+            log_stats['test_band_norm_entropy'] = test_attn['band_norm_entropy']
+            log_stats['test_channel_norm_entropy'] = test_attn['channel_norm_entropy']
+            log_stats['test_band_max'] = test_attn['band_max']
+            log_stats['test_channel_max'] = test_attn['channel_max']
 
         if args.output_dir and utils.is_main_process():
             if log_writer is not None:
@@ -813,10 +925,15 @@ def main(args):
     print('Training time {}'.format(total_time_str))
 
     print("Final evaluation and plotting...")
-    evaluate(data_loader_val, model, device, header='Val:', ch_names=ch_names,
-             metrics=metrics, is_binary=args.nb_roi == 1)
-    evaluate(data_loader_test, model, device, header='Test:', ch_names=ch_names,
-             metrics=metrics, is_binary=args.nb_roi == 1)
+    final_val = evaluate(data_loader_val, model, device, header='Val:', ch_names=ch_names,
+                         metrics=metrics, is_binary=args.nb_roi == 1)
+    final_test = evaluate(data_loader_test, model, device, header='Test:', ch_names=ch_names,
+                          metrics=metrics, is_binary=args.nb_roi == 1)
+    # CHANGE: weights of the model used for the final evaluation. On the
+    # accuracy path this is the restored best-validation epoch, not the last one.
+    final_epoch = best_epoch if (args.accuracy_tweaks and best_state is not None) else (args.epochs - 1)
+    _log_attention_weights(args, final_epoch, 'val_final', final_val, ch_names, log_writer=log_writer)
+    _log_attention_weights(args, final_epoch, 'test_final', final_test, ch_names, log_writer=log_writer)
 
 
 if __name__ == '__main__':
